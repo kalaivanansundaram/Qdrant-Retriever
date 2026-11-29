@@ -5,6 +5,7 @@ from __future__ import annotations
 from qdrant_client import models
 
 from agent import store
+from agent.text_utils import parse_open_tickets
 
 
 def qdrant_search(text: str, open_keys: list[str], limit: int = 3, min_score: float = 0.0) -> list[dict]:
@@ -39,20 +40,31 @@ def qdrant_search(text: str, open_keys: list[str], limit: int = 3, min_score: fl
     ]
 
 
-def qdrant_upsert(text: str, ticket_id: str) -> dict:
-    """File a new ticket by writing it to Qdrant. Returns {"stored": True, "ticket_id", "point_id"}."""
+def qdrant_upsert(text: str, status: str = "open") -> dict:
+    """Write tickets into Qdrant. `text` holds one ticket per line as "id: text".
+
+    The agent uses it twice: to load the request's open tickets (status "open") and to
+    file a genuinely new ticket (status "new"). Points are keyed by id + text, so loading
+    the same open tickets again never creates copies.
+    Returns {"stored": bool, "count", "ticket_ids", "doc_keys"}.
+    """
+    tickets, _ = parse_open_tickets(text)
+    if not tickets:
+        return {"stored": False, "count": 0, "ticket_ids": [], "doc_keys": []}
     qc = store.client()
-    key = store.doc_key(ticket_id, text)
-    pid = store.point_id(f"filed::{key}")
+    prefix = "" if status == "open" else f"{status}::"
+    keys = [prefix + store.doc_key(t.ticket_id, t.text) for t in tickets]
+    vectors = store.embed([t.text for t in tickets])
     qc.upsert(
         store.collection_name(),
         points=[
             models.PointStruct(
-                id=pid,
-                vector=store.embed([text])[0],
-                payload={"ticket_id": ticket_id, "text": text, "doc_key": f"filed::{key}", "status": "new"},
+                id=store.point_id(k),
+                vector=v,
+                payload={"ticket_id": t.ticket_id, "text": t.text, "doc_key": k, "status": status},
             )
+            for k, t, v in zip(keys, tickets, vectors)
         ],
         wait=True,
     )
-    return {"stored": True, "ticket_id": ticket_id, "point_id": pid}
+    return {"stored": True, "count": len(tickets), "ticket_ids": [t.ticket_id for t in tickets], "doc_keys": keys}

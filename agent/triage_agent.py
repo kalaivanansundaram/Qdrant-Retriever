@@ -2,7 +2,7 @@
 
 Flow for every request:
   1. Validate the new ticket text and parse the open tickets ("id: text" per line).
-  2. Sync the open tickets into Qdrant (embedded, keyed by id + text so re-sends are idempotent).
+  2. qdrant.upsert: load the open tickets into Qdrant (keyed by id + text so re-sends are idempotent).
   3. qdrant.search: find the open tickets closest in meaning to the new one.
   4. Decide: Gemini reads the new ticket and the top matches and says duplicate/new;
      a cosine-score threshold decides when the LLM is unavailable.
@@ -27,6 +27,7 @@ NO_MATCH_FLOOR = 0.20           # below this nothing is close enough to be a dup
 RELEVANCE_FLOOR = float(os.getenv("RELEVANCE_FLOOR", "0.40"))  # search drops hits below this
 FALLBACK_RELEVANCE_FLOOR = 0.15
 TOP_K = 3
+OPEN_STATUS, NEW_STATUS = "open", "new"
 TOOL_ATTEMPTS = 2               # one retry for a tool that errors or times out
 
 
@@ -35,6 +36,8 @@ class TicketTriageAgent:
         self.top_k = TOP_K
         self.attempts = TOOL_ATTEMPTS
         self.min_score = RELEVANCE_FLOOR
+        self.open_status = OPEN_STATUS
+        self.new_status = NEW_STATUS
         self.trajectory: list[dict] = []
         self.last_tool_error = ""
 
@@ -57,14 +60,14 @@ class TicketTriageAgent:
         reply.update(extra)
         return reply
 
-    def _upsert(self, text: str, ticket_id: str):
+    def _upsert(self, text: str, status: str):
         """Run qdrant.upsert with one retry. Returns the tool result, or None if it kept failing."""
         self.last_tool_error = ""
         for attempt in range(self.attempts):
             started = time.perf_counter()
             try:
-                result = tools.qdrant_upsert(text=text, ticket_id=ticket_id)
-                self._trace("qdrant.upsert", "ok", started, f"filed as {ticket_id}")
+                result = tools.qdrant_upsert(text=text, status=status)
+                self._trace("qdrant.upsert", "ok", started, f"{result.get('count', 0)} {status} ticket(s) written")
                 return result
             except Exception as exc:
                 self.last_tool_error = type(exc).__name__
@@ -91,7 +94,12 @@ class TicketTriageAgent:
 
         open_tickets, warnings = parse_open_tickets(tickets)
         open_ids = [t.ticket_id for t in open_tickets]
-        keys = store.index_open_tickets(open_tickets)
+        # ---- qdrant.upsert #1: load this request's open tickets into Qdrant
+        keys = [store.doc_key(t.ticket_id, t.text) for t in open_tickets]
+        if open_tickets:
+            loaded = self._upsert("\n".join(f"{t.ticket_id}: {t.text}" for t in open_tickets), self.open_status)
+            if loaded is None:
+                warnings.append("loading the open tickets into Qdrant failed; searched what was already stored")
         if store.embedder_name() == "hashed-ngrams":
             self.min_score = FALLBACK_RELEVANCE_FLOOR
 
@@ -107,16 +115,10 @@ class TicketTriageAgent:
                 search_error = type(exc).__name__
                 self._trace("qdrant.search", "error", started, f"{search_error}: {exc}")
         if matches is None:
-            # Search is down, so duplicates cannot be checked. Do not lose the ticket:
-            # file it for manual review with qdrant.upsert, and report the failure.
-            new_id = next_ticket_id(open_ids)
-            filed = self._upsert(redact(text), new_id)
-            kept = f"It was filed as {new_id} for manual duplicate review." if filed else "Filing it also failed, so it was NOT stored."
-            return self._reply(
-                "error",
+            return self._error(
                 f"The Qdrant search tool failed ({search_error}) after {self.attempts} attempts, so the ticket "
-                f"could not be checked for duplicates. {kept} Please retry.",
-                "", "", "yes" if filed else "", warnings=warnings,
+                "could not be checked for duplicates. It was not stored; please retry.",
+                warnings=warnings,
             )
 
         # ---- decide
@@ -141,10 +143,10 @@ class TicketTriageAgent:
                 answer += f" Reason: {decision['reason']}"
             return self._reply("ok", answer, "duplicate", hit["ticket_id"], "no", **common)
 
-        # ---- new → qdrant.upsert
+        # ---- new → qdrant.upsert #2: file the new ticket
         new_id = next_ticket_id(open_ids)
         safe_text = redact(text)
-        result = self._upsert(safe_text, new_id)
+        result = self._upsert(f"{new_id}: {safe_text}", self.new_status)
         upsert_error = self.last_tool_error
 
         closest = (
