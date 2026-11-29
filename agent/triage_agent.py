@@ -24,6 +24,8 @@ DUP_THRESHOLD = float(os.getenv("DUP_THRESHOLD", "0.62"))
 FALLBACK_DUP_THRESHOLD = 0.45   # for the offline hashed-ngram embedding
 NEAR_EXACT = 0.95               # practically the same text: duplicate without asking the LLM
 NO_MATCH_FLOOR = 0.20           # below this nothing is close enough to be a duplicate
+RELEVANCE_FLOOR = float(os.getenv("RELEVANCE_FLOOR", "0.40"))  # search drops hits below this
+FALLBACK_RELEVANCE_FLOOR = 0.15
 TOP_K = 3
 TOOL_ATTEMPTS = 2               # one retry for a tool that errors or times out
 
@@ -32,7 +34,9 @@ class TicketTriageAgent:
     def __init__(self) -> None:
         self.top_k = TOP_K
         self.attempts = TOOL_ATTEMPTS
+        self.min_score = RELEVANCE_FLOOR
         self.trajectory: list[dict] = []
+        self.last_tool_error = ""
 
     # ------------------------------------------------------------------ helpers
     def _trace(self, capability: str, status: str, started: float, detail: str = "") -> None:
@@ -52,6 +56,20 @@ class TicketTriageAgent:
         }
         reply.update(extra)
         return reply
+
+    def _upsert(self, text: str, ticket_id: str):
+        """Run qdrant.upsert with one retry. Returns the tool result, or None if it kept failing."""
+        self.last_tool_error = ""
+        for attempt in range(self.attempts):
+            started = time.perf_counter()
+            try:
+                result = tools.qdrant_upsert(text=text, ticket_id=ticket_id)
+                self._trace("qdrant.upsert", "ok", started, f"filed as {ticket_id}")
+                return result
+            except Exception as exc:
+                self.last_tool_error = type(exc).__name__
+                self._trace("qdrant.upsert", "error", started, f"{self.last_tool_error}: {exc}")
+        return None
 
     def _error(self, answer: str, **extra) -> dict:
         return self._reply("error", answer, "", "", "", **extra)
@@ -74,23 +92,31 @@ class TicketTriageAgent:
         open_tickets, warnings = parse_open_tickets(tickets)
         open_ids = [t.ticket_id for t in open_tickets]
         keys = store.index_open_tickets(open_tickets)
+        if store.embedder_name() == "hashed-ngrams":
+            self.min_score = FALLBACK_RELEVANCE_FLOOR
 
         # ---- qdrant.search (always run for a valid new ticket)
         matches, search_error = None, ""
         for attempt in range(self.attempts):
             started = time.perf_counter()
             try:
-                matches = tools.qdrant_search(text=text, open_keys=keys, limit=self.top_k)
+                matches = tools.qdrant_search(text=text, open_keys=keys, limit=self.top_k, min_score=self.min_score)
                 self._trace("qdrant.search", "ok", started, f"{len(matches)} match(es)")
                 break
             except Exception as exc:
                 search_error = type(exc).__name__
                 self._trace("qdrant.search", "error", started, f"{search_error}: {exc}")
         if matches is None:
-            return self._error(
-                f"The Qdrant search tool failed ({search_error}) after {self.attempts} attempts, so the "
-                "ticket could not be checked for duplicates. It was not stored; please retry.",
-                warnings=warnings,
+            # Search is down, so duplicates cannot be checked. Do not lose the ticket:
+            # file it for manual review with qdrant.upsert, and report the failure.
+            new_id = next_ticket_id(open_ids)
+            filed = self._upsert(redact(text), new_id)
+            kept = f"It was filed as {new_id} for manual duplicate review." if filed else "Filing it also failed, so it was NOT stored."
+            return self._reply(
+                "error",
+                f"The Qdrant search tool failed ({search_error}) after {self.attempts} attempts, so the ticket "
+                f"could not be checked for duplicates. {kept} Please retry.",
+                "", "", "yes" if filed else "", warnings=warnings,
             )
 
         # ---- decide
@@ -109,7 +135,7 @@ class TicketTriageAgent:
             hit = next(m for m in matches if m["ticket_id"] == decision["match"])
             answer = (
                 f"Duplicate of {hit['ticket_id']}: \"{hit['text']}\" describes the same problem "
-                f"(similarity {hit['score']:.2f}). Linked the new ticket to {hit['ticket_id']} and did not store a copy."
+                f"(similarity {hit['score']:.2f}), so it is linked to {hit['ticket_id']} instead of being filed again."
             )
             if decision.get("reason"):
                 answer += f" Reason: {decision['reason']}"
@@ -118,22 +144,13 @@ class TicketTriageAgent:
         # ---- new → qdrant.upsert
         new_id = next_ticket_id(open_ids)
         safe_text = redact(text)
-        upsert_error = ""
-        for attempt in range(self.attempts):
-            started = time.perf_counter()
-            try:
-                result = tools.qdrant_upsert(text=safe_text, ticket_id=new_id)
-                self._trace("qdrant.upsert", "ok", started, f"filed as {new_id}")
-                break
-            except Exception as exc:
-                result = None
-                upsert_error = type(exc).__name__
-                self._trace("qdrant.upsert", "error", started, f"{upsert_error}: {exc}")
+        result = self._upsert(safe_text, new_id)
+        upsert_error = self.last_tool_error
 
         closest = (
             f"The closest open ticket was {best['ticket_id']} (\"{best['text']}\", similarity {best['score']:.2f}), "
             "which is a different problem."
-            if best else "There were no open tickets to compare against."
+            if best else "No open ticket is similar to it."
         )
         if decision.get("reason") and best:
             closest += f" Reason: {decision['reason']}"
@@ -146,13 +163,13 @@ class TicketTriageAgent:
             )
         return self._reply(
             "ok",
-            f"New ticket: no open ticket describes the same problem. {closest} Filed it in Qdrant as {new_id}.",
+            f"New ticket: no open ticket describes the same problem. {closest} Filed it as {new_id}.",
             "new", "none", "yes", new_ticket_id=new_id, **common,
         )
 
     def _decide(self, text: str, matches: list[dict]) -> dict:
         if not matches:
-            return {"verdict": "new", "match": "none", "decided_by": "no-open-tickets"}
+            return {"verdict": "new", "match": "none", "decided_by": "no-close-match"}
         best = matches[0]
         if best["score"] >= NEAR_EXACT:
             return {"verdict": "duplicate", "match": best["ticket_id"], "decided_by": "near-exact-score"}
