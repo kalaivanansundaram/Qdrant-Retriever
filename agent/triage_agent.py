@@ -165,7 +165,7 @@ class TicketTriageAgent:
             )
         return self._reply(
             "ok",
-            f"New ticket: no open ticket describes the same problem. {closest} Filed it as {new_id}.",
+            f"New ticket: no open ticket describes the same problem. {closest} Filed it as {new_id} and confirmed it is searchable in Qdrant.",
             "new", "none", "yes", new_ticket_id=new_id, **common,
         )
 

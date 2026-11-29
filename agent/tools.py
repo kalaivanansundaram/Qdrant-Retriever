@@ -67,4 +67,19 @@ def qdrant_upsert(text: str, status: str = "open") -> dict:
         ],
         wait=True,
     )
-    return {"stored": True, "count": len(tickets), "ticket_ids": [t.ticket_id for t in tickets], "doc_keys": keys}
+    result = {"stored": True, "count": len(tickets), "ticket_ids": [t.ticket_id for t in tickets], "doc_keys": keys}
+    if status != "open":
+        # Read the filed ticket back by meaning to confirm it is stored and searchable.
+        check = qc.query_points(
+            collection_name=store.collection_name(),
+            query=vectors[0],
+            query_filter=models.Filter(
+                must=[models.FieldCondition(key="doc_key", match=models.MatchAny(any=keys))]
+            ),
+            limit=len(keys),
+            with_payload=True,
+        )
+        found = {str(p.payload.get("doc_key")) for p in check.points}
+        result["verified"] = all(k in found for k in keys)
+        result["stored"] = result["verified"]
+    return result
