@@ -1,0 +1,98 @@
+# HiDevs agent_config.yaml for: Ticket triage agent
+# The names on the LEFT come from the problem and must stay as they are.
+
+ps_id: "qdrant-ticket-triage-agent"
+
+entry:
+  type: "python"
+  class: "agent.triage_agent:TicketTriageAgent"
+  method: "run"
+  arguments:
+    docs.tickets: "tickets"
+    ticket.text: "text"
+
+input:
+  schema:
+    type: "object"
+    required:
+      - "tickets"
+      - "text"
+    properties:
+      tickets:
+        type: "string"
+      text:
+        type: "string"
+  mapping:
+    docs.tickets: "tickets"
+    ticket.text: "text"
+
+output:
+  schema:
+    type: "object"
+    required:
+      - "status"
+      - "answer"
+      - "verdict"
+      - "match"
+      - "stored"
+      - "trajectory"
+    properties:
+      status:
+        type: "string"
+        enum:
+          - "ok"
+          - "error"
+      answer:
+        type: "string"
+      verdict:
+        type: "string"
+        enum:
+          - "duplicate"
+          - "new"
+          - ""
+      match:
+        type: "string"
+      stored:
+        type: "string"
+        enum:
+          - "yes"
+          - "no"
+          - ""
+      trajectory:
+        type: "array"
+  mapping:
+    report.text: "$.answer"
+    ticket.verdict: "$.verdict"
+    ticket.match: "$.match"
+    ticket.stored: "$.stored"
+    run.status: "$.status"
+  tool_trace: "$.trajectory"
+
+normalizers:
+  run.status:
+    type: "enum_map"
+    values:
+      ok: "complete"
+      error: "failed"
+
+tools:
+  - capability: "qdrant.upsert"
+    function: "agent.tools:qdrant_upsert"
+    arguments:
+      docs.tickets: "text"
+  - capability: "qdrant.search"
+    function: "agent.tools:qdrant_search"
+    arguments:
+      docs.tickets: "text"
+
+requirements:
+  frameworks: []
+  llm:
+    provider: "google"
+    model: "gemini-2.5-flash"
+    import: "langchain_google_genai"
+    call: "llm.invoke"
+  vector_store:
+    name: "qdrant"
+    import: "qdrant_client"
+    call: "qdrant_client.QdrantClient.query_points"

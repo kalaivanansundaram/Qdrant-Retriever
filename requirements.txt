@@ -1,0 +1,4 @@
+hidevs-eval
+qdrant-client[fastembed]>=1.12
+langchain-google-genai>=2.1
+pyyaml
